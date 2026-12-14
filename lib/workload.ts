@@ -178,6 +178,8 @@ export async function main(
     queued: Date.now(),
   };
   let signal = 0;
+  // Session owners such as full-run send cancellation to all groups in their session.
+  const supervised = process.env.WORKLOAD_KEEP_SESSION === "1";
   let child: ReturnType<typeof Bun.spawn> | undefined;
   for (const [name, num] of [
     ["SIGTERM", 15],
@@ -188,7 +190,7 @@ export async function main(
       signal = num;
       if (child)
         try {
-          process.kill(-child.pid, name);
+          if (!supervised) process.kill(-child.pid, name);
         } catch {
           child.kill(name);
         }
@@ -236,7 +238,7 @@ export async function main(
         : args;
     // A supervisor keeps the lease if the CLI dies. Close it before a daemon can inherit it.
     child = Bun.spawn(["sh", "-c", '"$@" 3>&-; exit $?', "workload", ...cmd], {
-      detached: true,
+      detached: !supervised,
       stdio: ["inherit", "inherit", "inherit", lease],
       env: { ...process.env, WORKLOAD_JOB: id },
     });
