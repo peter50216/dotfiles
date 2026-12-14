@@ -4,8 +4,9 @@ stylua = "latest"
 "github:kamadorueda/alejandra" = { version = "latest", matching = "musl" }
 
 [tasks.check]
-description = "Nix syntax, nix/lua formatting, and shellcheck"
+description = "Nix syntax, nix/lua formatting, shellcheck, and workload tests"
 run = [
+  "bun test tests/workload",
   "nix-instantiate --parse default.nix > /dev/null",
   "alejandra --check . --exclude ./npins",
   "stylua --check external/nvim",
