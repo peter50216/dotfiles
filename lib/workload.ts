@@ -21,6 +21,7 @@ type Job = {
   command: string;
   queued: number;
   started?: number;
+  bypassed?: boolean;
 };
 type Queue = { jobs: Job[]; pressure: string; updated: number };
 
@@ -205,16 +206,24 @@ export async function main(
           job = entry;
           q.jobs.push(job);
         }
-        const pos = q.jobs.filter((j) => !j.started).indexOf(job);
-        if (pos > 0) return "queue #" + (pos + 1);
+        const waiting = q.jobs.filter((j) => !j.started);
+        const head = waiting[0]!;
+        const active = q.jobs.filter((j) => j.started).map((j) => j.tier);
         if (q.pressure) return q.pressure;
-        if (
-          !admit(
-            q.jobs.filter((j) => j.started).map((j) => j.tier),
-            tier,
+        if (job !== head) {
+          // Only the oldest medium can fill a spare slot. Reserve the next turn for the head.
+          if (
+            head.tier !== "heavy" ||
+            head.bypassed ||
+            active.length !== 1 ||
+            active[0] !== "medium" ||
+            waiting.find((j) => j.tier === "medium") !== job
           )
-        )
+            return "queue #" + (waiting.indexOf(job) + 1);
+          head.bypassed = true;
+        } else if (!admit(active, tier)) {
           return "capacity";
+        }
         job.started = Date.now();
         return "";
       });
@@ -241,7 +250,7 @@ export async function main(
       [
         "sh",
         "-c",
-        'trap : TERM HUP INT; "$@" 3>&-; exit $?',
+        'trap "exit 143" TERM; trap "exit 129" HUP; trap "exit 130" INT; "$@" 3>&-; exit $?',
         "workload",
         ...cmd,
       ],

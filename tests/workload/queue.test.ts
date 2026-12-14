@@ -25,7 +25,7 @@ test("FIFO, cancellation, nested execution and exit status", async () => {
   const cli = [process.execPath, import.meta.dir + "/fixture.ts"];
   const run = (...args: string[]) =>
     Bun.spawn([...cli, ...args], {
-      env: { ...process.env, TEST_QUEUE: dir },
+      env: { ...process.env, TEST_QUEUE: dir, WORKLOAD_KEEP_SESSION: "0" },
       stderr: "pipe",
     });
   async function waitFor(check: () => boolean) {
@@ -75,7 +75,7 @@ test("a killed CLI leaves the slot with its foreground command", async () => {
   const dir = mkdtempSync("/tmp/workload-test-");
   const run = (...args: string[]) =>
     Bun.spawn([process.execPath, import.meta.dir + "/fixture.ts", ...args], {
-      env: { ...process.env, TEST_QUEUE: dir },
+      env: { ...process.env, TEST_QUEUE: dir, WORKLOAD_KEEP_SESSION: "0" },
       stderr: "pipe",
     });
   const first = run(
@@ -105,7 +105,7 @@ test("pressure pauses the head and two medium jobs share capacity", async () => 
   const cli = [process.execPath, import.meta.dir + "/fixture.ts"];
   const run = (...args: string[]) =>
     Bun.spawn([...cli, ...args], {
-      env: { ...process.env, TEST_QUEUE: dir },
+      env: { ...process.env, TEST_QUEUE: dir, WORKLOAD_KEEP_SESSION: "0" },
       stderr: "pipe",
     });
   const start = () =>
@@ -182,7 +182,7 @@ test("TERM retains the slot until the command finishes cleanup", async () => {
   const dir = mkdtempSync("/tmp/workload-test-");
   const run = (...args: string[]) =>
     Bun.spawn([process.execPath, import.meta.dir + "/fixture.ts", ...args], {
-      env: { ...process.env, TEST_QUEUE: dir },
+      env: { ...process.env, TEST_QUEUE: dir, WORKLOAD_KEEP_SESSION: "0" },
       stderr: "pipe",
     });
   const first = run(
@@ -190,7 +190,7 @@ test("TERM retains the slot until the command finishes cleanup", async () => {
     "--",
     "sh",
     "-c",
-    `trap 'sleep 0.3; touch ${dir}/clean; exit 0' TERM; echo ready; while :; do sleep 0.1; done`,
+    `trap 'sleep 0.3; touch ${dir}/clean; exit 0' TERM; echo ready; while ! test -e ${dir}/release; do sleep 0.1; done`,
   );
   try {
     expect((await first.stdout.getReader().read()).value).toBeDefined();
@@ -198,6 +198,58 @@ test("TERM retains the slot until the command finishes cleanup", async () => {
     expect(await first.exited).toBe(143);
     expect(existsSync(dir + "/clean")).toBe(true);
   } finally {
+    writeFileSync(dir + "/release", "");
+    await first.exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 10000);
+
+test("a second medium fills the gap but the heavy head can only be passed once", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  const run = (tier: string, command: string) =>
+    Bun.spawn(
+      [
+        process.execPath,
+        import.meta.dir + "/fixture.ts",
+        tier,
+        "--",
+        "sh",
+        "-c",
+        command,
+      ],
+      {
+        env: { ...process.env, TEST_QUEUE: dir, WORKLOAD_KEEP_SESSION: "0" },
+        stderr: "pipe",
+      },
+    );
+  const hold = (name: string) =>
+    `echo ready; while ! test -e ${dir}/${name}; do sleep 0.05; done`;
+  const first = run("medium", hold("release"));
+  const children = [first];
+  try {
+    expect((await first.stdout.getReader().read()).value).toBeDefined();
+    const heavy = run("heavy", hold("done"));
+    children.push(heavy);
+    expect(
+      new TextDecoder().decode((await heavy.stderr.getReader().read()).value),
+    ).toContain("capacity");
+    const second = run("medium", "exit 23");
+    children.push(second);
+    expect(await second.exited).toBe(23);
+    const third = run("medium", `touch ${dir}/third`);
+    children.push(third);
+    expect(
+      new TextDecoder().decode((await third.stderr.getReader().read()).value),
+    ).toContain("queue #2");
+    writeFileSync(dir + "/release", "");
+    expect((await heavy.stdout.getReader().read()).value).toBeDefined();
+    expect(existsSync(dir + "/third")).toBe(false);
+    writeFileSync(dir + "/done", "");
+    expect(await third.exited).toBe(0);
+    expect(existsSync(dir + "/third")).toBe(true);
+  } finally {
+    for (const name of ["release", "done"]) writeFileSync(dir + "/" + name, "");
+    await Promise.all(children.map((child) => child.exited));
     rmSync(dir, { recursive: true, force: true });
   }
 }, 10000);
