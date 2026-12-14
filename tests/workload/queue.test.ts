@@ -177,3 +177,27 @@ test("a session supervisor can reach the foreground command", async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("TERM retains the slot until the command finishes cleanup", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  const run = (...args: string[]) =>
+    Bun.spawn([process.execPath, import.meta.dir + "/fixture.ts", ...args], {
+      env: { ...process.env, TEST_QUEUE: dir },
+      stderr: "pipe",
+    });
+  const first = run(
+    "heavy",
+    "--",
+    "sh",
+    "-c",
+    `trap 'sleep 0.3; touch ${dir}/clean; exit 0' TERM; echo ready; while :; do sleep 0.1; done`,
+  );
+  try {
+    expect((await first.stdout.getReader().read()).value).toBeDefined();
+    first.kill("SIGTERM");
+    expect(await first.exited).toBe(143);
+    expect(existsSync(dir + "/clean")).toBe(true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 10000);
