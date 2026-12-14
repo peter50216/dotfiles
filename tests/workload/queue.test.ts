@@ -1,0 +1,148 @@
+import { mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import { test, expect } from "bun:test";
+import { admit, pressure } from "../../lib/workload";
+test("a heavy job runs alone", () => {
+  expect(admit([], "heavy")).toBe(true);
+  expect(admit(["heavy"], "medium")).toBe(false);
+  expect(admit(["heavy"], "heavy")).toBe(false);
+  expect(admit(["medium"], "heavy")).toBe(false);
+});
+test("at most two medium jobs run together", () => {
+  expect(admit(["medium"], "medium")).toBe(true);
+  expect(admit(["medium", "medium"], "medium")).toBe(false);
+});
+test("memory, PSI and the agent slice can each pause admission", () => {
+  expect(pressure("MemAvailable: 4194303 kB", "", 0, 0)).toBe("memory");
+  expect(pressure("", "full avg10=5.00", 0, 0)).toBe("psi");
+  expect(pressure("", "", 95, 100)).toBe("agents");
+  expect(pressure("MemAvailable: 4194304 kB", "full avg10=4.99", 94, 100)).toBe(
+    "",
+  );
+});
+
+test("FIFO, cancellation, nested execution and exit status", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  const cli = [process.execPath, import.meta.dir + "/fixture.ts"];
+  const run = (...args: string[]) =>
+    Bun.spawn([...cli, ...args], {
+      env: { ...process.env, TEST_QUEUE: dir },
+      stderr: "pipe",
+    });
+  async function waitFor(check: () => boolean) {
+    for (let i = 0; i < 150; i++) {
+      if (check()) return;
+      await Bun.sleep(20);
+    }
+    throw Error("Queue did not reach expected state");
+  }
+  const start = (name: string) =>
+    run(
+      "heavy",
+      "--",
+      "sh",
+      "-c",
+      `touch ${dir}/${name}; while ! test -e ${dir}/release; do sleep 0.05; done`,
+    );
+  const first = start("first");
+  try {
+    await waitFor(() => existsSync(dir + "/first"));
+    const cancelled = start("cancelled");
+    expect((await cancelled.stderr.getReader().read()).value).toBeDefined();
+    const last = start("last");
+    expect((await last.stderr.getReader().read()).value).toBeDefined();
+    const status = await new Response(run("status").stdout).text();
+    expect(status).toContain("WAIT #2");
+    cancelled.kill("SIGTERM");
+    expect(await cancelled.exited).toBe(143);
+    expect(existsSync(dir + "/last")).toBe(false);
+    writeFileSync(dir + "/release", "");
+    expect(await first.exited).toBe(0);
+    expect(await last.exited).toBe(0);
+    expect(existsSync(dir + "/cancelled")).toBe(false);
+    expect(
+      await run("heavy", "--", ...cli, "heavy", "--", "sh", "-c", "exit 42")
+        .exited,
+    ).toBe(42);
+    expect(await new Response(run("status").stdout).text()).toBe("Idle\n");
+  } finally {
+    writeFileSync(dir + "/release", "");
+    await first.exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 10000);
+
+test("a killed CLI leaves the slot with its foreground command", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  const run = (...args: string[]) =>
+    Bun.spawn([process.execPath, import.meta.dir + "/fixture.ts", ...args], {
+      env: { ...process.env, TEST_QUEUE: dir },
+      stderr: "pipe",
+    });
+  const first = run(
+    "heavy",
+    "--",
+    "sh",
+    "-c",
+    `echo ready; while ! test -e ${dir}/release; do sleep 0.05; done`,
+  );
+  try {
+    expect((await first.stdout.getReader().read()).value).toBeDefined();
+    first.kill("SIGKILL");
+    await first.exited;
+    expect(await new Response(run("status").stdout).text()).toContain(
+      "RUNNING",
+    );
+    writeFileSync(dir + "/release", "");
+    expect(await run("heavy", "--", "true").exited).toBe(0);
+  } finally {
+    writeFileSync(dir + "/release", "");
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 10000);
+
+test("pressure pauses the head and two medium jobs share capacity", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  const cli = [process.execPath, import.meta.dir + "/fixture.ts"];
+  const run = (...args: string[]) =>
+    Bun.spawn([...cli, ...args], {
+      env: { ...process.env, TEST_QUEUE: dir },
+      stderr: "pipe",
+    });
+  const start = () =>
+    run(
+      "medium",
+      "--",
+      "sh",
+      "-c",
+      `echo ready; while ! test -e ${dir}/release; do sleep 0.05; done`,
+    );
+  writeFileSync(dir + "/pause", "");
+  const first = start();
+  try {
+    expect(
+      new TextDecoder().decode((await first.stderr.getReader().read()).value),
+    ).toContain("psi");
+    expect(await new Response(run("status").stdout).text()).toContain(
+      "WAIT #1",
+    );
+    rmSync(dir + "/pause");
+    expect((await first.stdout.getReader().read()).value).toBeDefined();
+    const second = start();
+    expect((await second.stdout.getReader().read()).value).toBeDefined();
+    const third = start();
+    expect(
+      new TextDecoder().decode((await third.stderr.getReader().read()).value),
+    ).toContain("capacity");
+    writeFileSync(dir + "/release", "");
+    expect(
+      await Promise.all([first.exited, second.exited, third.exited]),
+    ).toEqual([0, 0, 0]);
+    expect(
+      await run("medium", "--", ...cli, "heavy", "--", "true").exited,
+    ).not.toBe(0);
+  } finally {
+    writeFileSync(dir + "/release", "");
+    await first.exited;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 10000);

@@ -1,0 +1,25 @@
+# Shared workload queue on fw-dev
+
+Run `bin/workload` with Bun on Linux. The command needs util-linux and glibc.
+All clients must share the same user ID and the same `/tmp` directory.
+
+- For a full build or test suite, use `workload heavy -- mise run check`.
+- For a focused test, use `workload medium -- bun test tests/workload`.
+- For the queue order and the reason for a pause, use `workload status`.
+- To cancel a request, interrupt the original command. Do not submit a duplicate.
+- Run editors, searches and long-lived servers outside the queue.
+
+The queue admits jobs in order. One heavy job or two medium jobs can run at once.
+A heavy command inherits at most six CPUs. Existing daemons can keep their original CPU set.
+Nested commands reuse the outer slot. Use the heavy tier for the outermost command if any step needs it.
+
+New jobs wait under any of these conditions.
+
+- The host has less than 4 GiB of available memory.
+- The 10-second average of full memory pressure reaches 5 percent.
+- The T3 agent slice uses at least 95 percent of its soft limit after the deduction of inactive file cache.
+
+The queue uses advisory locks. Commands outside the queue do not observe these limits.
+The supervisor holds the slot until the foreground command exits, even if the CLI dies.
+The private directory `/tmp/workload-<uid>` holds the locks and the status file.
+The status file excludes command arguments. T3 ignores samples older than 20 seconds.
