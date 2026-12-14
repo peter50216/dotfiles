@@ -237,11 +237,20 @@ export async function main(
         ? ["taskset", "-c", cpus.slice(0, 6).join(","), ...args]
         : args;
     // A supervisor keeps the lease if the CLI dies. Close it before a daemon can inherit it.
-    child = Bun.spawn(["sh", "-c", '"$@" 3>&-; exit $?', "workload", ...cmd], {
-      detached: !supervised,
-      stdio: ["inherit", "inherit", "inherit", lease],
-      env: { ...process.env, WORKLOAD_JOB: id },
-    });
+    child = Bun.spawn(
+      [
+        "sh",
+        "-c",
+        'trap : TERM HUP INT; "$@" 3>&-; exit $?',
+        "workload",
+        ...cmd,
+      ],
+      {
+        detached: !supervised,
+        stdio: ["inherit", "inherit", "inherit", lease],
+        env: { ...process.env, WORKLOAD_JOB: id },
+      },
+    );
     const heartbeat = setInterval(() => update(() => {}), 5000);
     const code = await child.exited;
     clearInterval(heartbeat);
