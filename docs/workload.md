@@ -23,3 +23,6 @@ The queue uses advisory locks. Commands outside the queue do not observe these l
 The supervisor holds the slot until the foreground command exits, even if the CLI dies.
 The private directory `/tmp/workload-<uid>` holds the locks and the status file.
 The status file excludes command arguments. T3 ignores samples older than 20 seconds.
+
+If a runner controls all process groups in its session, set `WORKLOAD_KEEP_SESSION=1`.
+The runner must signal the whole session on cancellation.

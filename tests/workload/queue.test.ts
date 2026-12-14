@@ -146,3 +146,34 @@ test("pressure pauses the head and two medium jobs share capacity", async () => 
     rmSync(dir, { recursive: true, force: true });
   }
 }, 10000);
+
+test("a session supervisor can reach the foreground command", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  try {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        import.meta.dir + "/fixture.ts",
+        "heavy",
+        "--",
+        "sh",
+        "-c",
+        "ps -o sid= -p $$",
+      ],
+      { env: { ...process.env, TEST_QUEUE: dir, WORKLOAD_KEEP_SESSION: "1" } },
+    );
+    const expected = Bun.spawnSync([
+      "ps",
+      "-o",
+      "sid=",
+      "-p",
+      String(process.pid),
+    ])
+      .stdout.toString()
+      .trim();
+    expect((await new Response(child.stdout).text()).trim()).toBe(expected);
+    expect(await child.exited).toBe(0);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
