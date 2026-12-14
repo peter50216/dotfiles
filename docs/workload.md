@@ -9,7 +9,9 @@ All clients must share the same user ID and the same `/tmp` directory.
 - To cancel a request, interrupt the original command. Do not submit a duplicate.
 - Run editors, searches and long-lived servers outside the queue.
 
-The queue admits jobs in order. One heavy job or two medium jobs can run at once.
+One heavy job or two medium jobs can run at once. Each tier keeps its arrival order.
+If one medium job runs, the oldest medium job can pass a heavy job at the front once.
+The heavy job then has priority until it starts or leaves the queue.
 A heavy command inherits at most six CPUs. Existing daemons can keep their original CPU set.
 Nested commands reuse the outer slot. Use the heavy tier for the outermost command if any step needs it.
 
