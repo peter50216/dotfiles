@@ -19,6 +19,8 @@ type Job = {
   agent: string;
   project: string;
   command: string;
+  cwd: string;
+  threadId?: string;
   queued: number;
   started?: number;
   bypassed?: boolean;
@@ -167,15 +169,18 @@ export async function main(
   const agent =
     /t3code-(claude|codex|acp|agy)-/.exec(read("/proc/self/cgroup"))?.[1] ??
     "shell";
+  const cwd = process.cwd();
+  const threadId = process.env.T3_THREAD_ID?.trim();
   const entry: Job = {
     id,
     tier,
     agent,
     project: label(
-      process.cwd().split("/.workspaces/")[0]!.split("/").pop() ||
-        basename(process.cwd()),
+      cwd.split("/.workspaces/")[0]!.split("/").pop() || basename(cwd),
     ),
     command: label(basename(args[0]!)),
+    cwd,
+    ...(threadId ? { threadId } : {}),
     queued: Date.now(),
   };
   let signal = 0;

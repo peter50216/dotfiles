@@ -1,4 +1,10 @@
-import { mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  existsSync,
+  writeFileSync,
+} from "node:fs";
 import { test, expect } from "bun:test";
 import { admit, pressure } from "../../lib/workload";
 test("a heavy job runs alone", () => {
@@ -251,5 +257,76 @@ test("a second medium fills the gap but the heavy head can only be passed once",
     for (const name of ["release", "done"]) writeFileSync(dir + "/" + name, "");
     await Promise.all(children.map((child) => child.exited));
     rmSync(dir, { recursive: true, force: true });
+  }
+}, 10000);
+
+test("queue.json records cwd and optional trimmed threadId", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  const workdir = mkdtempSync("/tmp/workload-cwd-");
+  const run = (env: Record<string, string | undefined>, release: string) => {
+    const merged: Record<string, string | undefined> = {
+      ...process.env,
+      TEST_QUEUE: dir,
+      WORKLOAD_KEEP_SESSION: "0",
+      ...env,
+    };
+    for (const [k, v] of Object.entries(merged)) {
+      if (v === undefined) delete merged[k];
+    }
+    return Bun.spawn(
+      [
+        process.execPath,
+        import.meta.dir + "/fixture.ts",
+        "medium",
+        "--",
+        "sh",
+        "-c",
+        `echo ready; while ! test -e ${dir}/${release}; do sleep 0.05; done`,
+      ],
+      { cwd: workdir, env: merged, stderr: "pipe" },
+    );
+  };
+  const children: ReturnType<typeof Bun.spawn>[] = [];
+  try {
+    const withThread = run({ T3_THREAD_ID: "  thread-123  " }, "rel1");
+    children.push(withThread);
+    expect((await withThread.stdout.getReader().read()).value).toBeDefined();
+
+    const withoutThread = run({ T3_THREAD_ID: undefined }, "rel2");
+    children.push(withoutThread);
+    expect((await withoutThread.stdout.getReader().read()).value).toBeDefined();
+
+    const emptyThread = run({ T3_THREAD_ID: "   " }, "rel3");
+    children.push(emptyThread);
+    expect((await emptyThread.stderr.getReader().read()).value).toBeDefined();
+
+    const queue = JSON.parse(readFileSync(dir + "/queue.json", "utf8")) as {
+      jobs: Array<Record<string, unknown>>;
+    };
+    expect(queue.jobs).toHaveLength(3);
+
+    const [first, second, third] = queue.jobs;
+    expect(first!.cwd).toBe(workdir);
+    expect(first!.threadId).toBe("thread-123");
+    expect(typeof first!.id).toBe("string");
+    expect(first!.tier).toBe("medium");
+    expect(typeof first!.agent).toBe("string");
+    expect(typeof first!.project).toBe("string");
+    expect(first!.command).toBe("sh");
+    expect(typeof first!.queued).toBe("number");
+    expect(typeof first!.started).toBe("number");
+
+    expect(second!.cwd).toBe(workdir);
+    expect("threadId" in second!).toBe(false);
+
+    expect(third!.cwd).toBe(workdir);
+    expect("threadId" in third!).toBe(false);
+    expect(third!.started).toBeUndefined();
+  } finally {
+    for (const name of ["rel1", "rel2", "rel3"])
+      writeFileSync(dir + "/" + name, "");
+    await Promise.all(children.map((child) => child.exited));
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(workdir, { recursive: true, force: true });
   }
 }, 10000);
