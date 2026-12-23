@@ -5,14 +5,22 @@ import {
   lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { basename } from "node:path";
+import { cpus, homedir } from "node:os";
+import { basename, dirname, join } from "node:path";
 
-type Tier = "heavy" | "medium";
+export type Tier = "auto" | "heavy" | "medium";
+export type WaitReason =
+  | "ramp_up"
+  | "memory_budget"
+  | "memory_pressure"
+  | "cpu_pressure"
+  | "concurrency_limit";
 type Job = {
   id: string;
   tier: Tier;
@@ -24,9 +32,36 @@ type Job = {
   threadId?: string;
   queued: number;
   started?: number;
-  bypassed?: boolean;
+  estimatedMemoryBytes?: number;
+  waitReason?: WaitReason;
 };
 type Queue = { jobs: Job[]; pressure: string; updated: number };
+export type SampleResult = {
+  memory: string;
+  cpu: string;
+  memAvailableBytes?: number;
+  sliceCurrentBytes?: number;
+  sliceHighBytes?: number;
+};
+export type CommandStat = {
+  peakBytes: number;
+  avgDurationMs: number;
+  samples: number;
+  updatedAt: number;
+};
+export type StatsStore = Record<string, CommandStat>;
+export type AdmissionOptions = {
+  running: Array<{ started?: number; estimatedMemoryBytes?: number }>;
+  candidateEstimatedMemoryBytes?: number;
+  now: number;
+  memoryPressure: string;
+  cpuPressure: string;
+  memAvailableBytes?: number;
+  sliceCurrentBytes?: number;
+  sliceHighBytes?: number;
+  maxConcurrent: number;
+  rampUpMs: number;
+};
 
 const flock = dlopen("libc.so.6", {
   flock: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
@@ -41,6 +76,10 @@ function read(file: string) {
   }
 }
 
+export const MEM_FLOOR_BYTES = 4 * 1024 ** 3;
+export const DEFAULT_MAX_CONCURRENT = 3;
+export const DEFAULT_RAMP_UP_MS = 6000;
+
 export function pressure(
   mem: string,
   psi: string,
@@ -54,30 +93,263 @@ export function pressure(
   return "";
 }
 
+export function cpuPressure(loadavg: string, cpuPsi: string, ncpu: number) {
+  const load1 = Number(/^([\d.]+)/.exec(loadavg.trim())?.[1]);
+  const loadLimit = Math.max(2, Math.floor(ncpu * 0.7));
+  if (Number.isFinite(load1) && load1 >= loadLimit) return "cpu-load";
+  const someAvg10 = Number(/some avg10=([\d.]+)/.exec(cpuPsi)?.[1]);
+  if (Number.isFinite(someAvg10) && someAvg10 >= 20) return "cpu-psi";
+  return "";
+}
+
 const slice =
   "/sys/fs/cgroup/user.slice/user-" +
   process.getuid!() +
   ".slice/user@" +
   process.getuid!() +
   ".service/app.slice/app-t3code.slice/app-t3code-agents.slice";
-function sample() {
+function sample(): SampleResult {
+  const meminfo = read("/proc/meminfo");
+  const memAvailableKb = Number(/MemAvailable:\s+(\d+)/.exec(meminfo)?.[1]);
+  const memAvailableBytes = Number.isFinite(memAvailableKb)
+    ? memAvailableKb * 1024
+    : undefined;
   // Discount inactive file cache that Linux can reclaim.
   const inactive = Number(
     /^inactive_file (\d+)/m.exec(read(slice + "/memory.stat"))?.[1] ?? 0,
   );
-  return pressure(
-    read("/proc/meminfo"),
-    read("/proc/pressure/memory"),
-    Number(read(slice + "/memory.current")) - inactive,
-    Number(read(slice + "/memory.high")),
-  );
+  const rawCurrent = Number(read(slice + "/memory.current"));
+  const sliceCurrentBytes = Number.isFinite(rawCurrent)
+    ? Math.max(0, rawCurrent - inactive)
+    : undefined;
+  const rawHigh = Number(read(slice + "/memory.high"));
+  const sliceHighBytes =
+    Number.isFinite(rawHigh) && rawHigh > 0 ? rawHigh : undefined;
+  return {
+    memory: pressure(
+      meminfo,
+      read("/proc/pressure/memory"),
+      sliceCurrentBytes ?? 0,
+      sliceHighBytes ?? 0,
+    ),
+    cpu: cpuPressure(
+      read("/proc/loadavg"),
+      read("/proc/pressure/cpu"),
+      cpus().length,
+    ),
+    memAvailableBytes,
+    sliceCurrentBytes,
+    sliceHighBytes,
+  };
 }
 
-export function admit(active: Tier[], next: Tier) {
-  return (
-    !active.length ||
-    (next === "medium" && active.length === 1 && active[0] === "medium")
+function parseEnvInt(
+  value: string | undefined,
+  fallback: number,
+  min: number,
+) {
+  if (value === undefined || value.trim() === "") return fallback;
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed >= min ? parsed : fallback;
+}
+
+export function admissionReason(opts: AdmissionOptions): WaitReason | "" {
+  if (opts.memoryPressure) return "memory_pressure";
+  if (opts.running.length === 0) return "";
+  if (opts.running.length >= opts.maxConcurrent) return "concurrency_limit";
+  if (opts.cpuPressure) return "cpu_pressure";
+
+  const lastStartedAt = opts.running.reduce<number | undefined>(
+    (latest, j) =>
+      j.started !== undefined && (latest === undefined || j.started > latest)
+        ? j.started
+        : latest,
+    undefined,
   );
+  if (
+    opts.rampUpMs > 0 &&
+    lastStartedAt !== undefined &&
+    opts.now - lastStartedAt < opts.rampUpMs
+  ) {
+    return "ramp_up";
+  }
+
+  const warmWindowMs = Math.max(opts.rampUpMs * 2, 12_000);
+  let reservedRunningBytes = 0;
+  for (const job of opts.running) {
+    if (!job.estimatedMemoryBytes || job.started === undefined) continue;
+    const elapsed = Math.max(0, opts.now - job.started);
+    if (elapsed < warmWindowMs) {
+      reservedRunningBytes +=
+        job.estimatedMemoryBytes * (1 - elapsed / warmWindowMs);
+    }
+  }
+  const neededBytes =
+    reservedRunningBytes + (opts.candidateEstimatedMemoryBytes ?? 0);
+  if (neededBytes > 0) {
+    if (
+      opts.memAvailableBytes !== undefined &&
+      opts.memAvailableBytes - neededBytes < MEM_FLOOR_BYTES
+    ) {
+      return "memory_budget";
+    }
+    if (
+      opts.sliceHighBytes !== undefined &&
+      opts.sliceHighBytes > 0 &&
+      opts.sliceCurrentBytes !== undefined &&
+      opts.sliceCurrentBytes + neededBytes >= opts.sliceHighBytes * 0.95
+    ) {
+      return "memory_budget";
+    }
+  }
+  return "";
+}
+
+export function parseCli(
+  argv: string[],
+):
+  | { kind: "status" }
+  | { kind: "run"; tier: Tier; args: string[] }
+  | { kind: "usage" } {
+  const [first, second, ...rest] = argv;
+  if (first === "status" && second === undefined) {
+    return { kind: "status" };
+  }
+  if (first === "--") {
+    const args = argv.slice(1);
+    return args.length
+      ? { kind: "run", tier: "auto", args }
+      : { kind: "usage" };
+  }
+  if (
+    (first === "run" || first === "heavy" || first === "medium") &&
+    second === "--" &&
+    rest.length
+  ) {
+    return {
+      kind: "run",
+      tier: first === "run" ? "auto" : first,
+      args: rest,
+    };
+  }
+  return { kind: "usage" };
+}
+
+const SHELL_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "fish"]);
+const RUN_SUBCOMMANDS = new Set(["run", "exec", "x", "task", "script"]);
+
+function isSignatureToken(token: string) {
+  if (!token || token.startsWith("-")) return false;
+  if (token.includes("/") || token.includes("=") || token.includes("://")) {
+    return false;
+  }
+  // Avoid ephemeral file names (e.g. foo.test.ts) while allowing script names like check:changed
+  if (/\.[a-z0-9]{1,5}$/i.test(token)) return false;
+  return true;
+}
+
+export function commandSignature(project: string, args: string[]) {
+  const exe = label(basename(args[0] ?? ""));
+  if (SHELL_COMMANDS.has(exe)) return `${project}::${exe}`;
+  const parts = [exe];
+  for (let i = 1; i < args.length; i++) {
+    const tok = args[i]!;
+    if (tok.startsWith("-")) continue;
+    if (!isSignatureToken(tok)) break;
+    parts.push(tok.slice(0, 48));
+    if (parts.length === 2 && RUN_SUBCOMMANDS.has(tok)) continue;
+    break;
+  }
+  return `${project}::${parts.join(" ")}`;
+}
+
+export function defaultStatsPath() {
+  const override = process.env.WORKLOAD_STATS_PATH?.trim();
+  if (override) return override;
+  const cacheHome =
+    process.env.XDG_CACHE_HOME?.trim() || join(homedir(), ".cache");
+  return join(cacheHome, "workload", "stats.json");
+}
+
+export function loadStats(statsPath: string): StatsStore {
+  try {
+    const raw = read(statsPath);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as StatsStore)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function recordCommandStat(
+  statsPath: string,
+  signature: string,
+  peakBytes: number,
+  durationMs: number,
+  now = Date.now(),
+): CommandStat | undefined {
+  if (!(peakBytes > 0) || !Number.isFinite(peakBytes)) return undefined;
+  try {
+    mkdirSync(dirname(statsPath), { recursive: true, mode: 0o700 });
+    const store = loadStats(statsPath);
+    const prev = store[signature];
+    const next: CommandStat = prev
+      ? {
+          // Adapt immediately to higher spikes; decay slowly on lighter runs.
+          peakBytes: Math.round(
+            Math.max(peakBytes, prev.peakBytes * 0.9 + peakBytes * 0.1),
+          ),
+          avgDurationMs: Math.round(
+            prev.avgDurationMs * 0.7 + Math.max(0, durationMs) * 0.3,
+          ),
+          samples: prev.samples + 1,
+          updatedAt: now,
+        }
+      : {
+          peakBytes: Math.round(peakBytes),
+          avgDurationMs: Math.round(Math.max(0, durationMs)),
+          samples: 1,
+          updatedAt: now,
+        };
+    store[signature] = next;
+    const tmp = `${statsPath}.${crypto.randomUUID()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n");
+    renameSync(tmp, statsPath);
+    return next;
+  } catch {
+    return undefined;
+  }
+}
+
+function readTreeRssBytes(rootPid: number): number {
+  const seen = new Set<number>();
+  const stack = [rootPid];
+  let totalKb = 0;
+  while (stack.length) {
+    const pid = stack.pop()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    const status = read(`/proc/${pid}/status`);
+    if (!status) continue;
+    const rss = /^VmRSS:\s+(\d+)\s+kB/m.exec(status)?.[1];
+    if (rss) totalKb += Number(rss);
+    try {
+      for (const tid of readdirSync(`/proc/${pid}/task`)) {
+        const children = read(`/proc/${pid}/task/${tid}/children`).trim();
+        if (!children) continue;
+        for (const childStr of children.split(/\s+/)) {
+          const childPid = Number(childStr);
+          if (Number.isInteger(childPid) && childPid > 0) stack.push(childPid);
+        }
+      }
+    } catch {
+      // Process may have exited between reads.
+    }
+  }
+  return totalKb * 1024;
 }
 
 function label(value: string) {
@@ -271,20 +543,31 @@ export function formatCommandLine(
   return line;
 }
 
+function normalizeSample(result: string | SampleResult): SampleResult {
+  return typeof result === "string" ? { memory: result, cpu: "" } : result;
+}
+
 export async function main(
   root = "/tmp/workload-" + process.getuid!(),
-  measure = sample,
+  measure: () => string | SampleResult = sample,
 ) {
-  const [tier, sep, ...args] = process.argv.slice(2);
-  if (
-    tier !== "status" &&
-    ((tier !== "heavy" && tier !== "medium") || sep !== "--" || !args.length)
-  ) {
+  const parsed = parseCli(process.argv.slice(2));
+  if (parsed.kind === "usage") {
     console.error(
-      "usage: workload status | workload (heavy|medium) -- command [args...]",
+      "usage: workload status | workload [run|heavy|medium] -- command [args...]",
     );
     return 2;
   }
+  const maxConcurrent = parseEnvInt(
+    process.env.WORKLOAD_MAX_CONCURRENT,
+    DEFAULT_MAX_CONCURRENT,
+    1,
+  );
+  const rampUpMs = parseEnvInt(
+    process.env.WORKLOAD_RAMP_UP_MS,
+    DEFAULT_RAMP_UP_MS,
+    0,
+  );
   // Sandboxes have separate PID namespaces. A kernel lock identifies a live job across them.
   mkdirSync(root, { recursive: true, mode: 0o700 });
   const stat = lstatSync(root);
@@ -297,7 +580,7 @@ export async function main(
   const file = root + "/queue.json";
   const mutex = openSync(root + "/mutex", "a");
   const id = crypto.randomUUID();
-  function update<T>(fn: (q: Queue) => T) {
+  function update<T>(fn: (q: Queue, sampled: SampleResult) => T) {
     if (flock(mutex, 2) !== 0) throw Error("Cannot lock queue");
     try {
       const q: Queue = JSON.parse(read(file) || '{"jobs":[]}');
@@ -310,9 +593,11 @@ export async function main(
         if (!live) rmSync(path, { force: true });
         return live;
       });
-      q.pressure = measure();
+      const sampled = normalizeSample(measure());
+      const activeCount = q.jobs.filter((j) => j.started).length;
+      q.pressure = sampled.memory || (activeCount > 0 ? sampled.cpu : "");
       q.updated = Date.now();
-      const result = fn(q);
+      const result = fn(q, sampled);
       writeFileSync(file + ".new", JSON.stringify(q));
       renameSync(file + ".new", file);
       return result;
@@ -320,7 +605,7 @@ export async function main(
       flock(mutex, 8);
     }
   }
-  if (tier === "status") {
+  if (parsed.kind === "status") {
     const q = update((q) => q);
     if (!q.jobs.length) console.log("Idle");
     let position = 0;
@@ -332,18 +617,18 @@ export async function main(
         j.project,
         j.command,
         Math.floor((Date.now() - (j.started ?? j.queued)) / 1000) + "s",
+        ...(!j.started && j.waitReason ? [`(${j.waitReason})`] : []),
       );
     if (q.pressure) console.log("Admission paused:", q.pressure);
     return 0;
   }
+  const { tier, args } = parsed;
   const parent = process.env.WORKLOAD_JOB;
   if (parent) {
     const owner = update((q) =>
       q.jobs.find((j) => j.id === parent && j.started),
     );
     if (owner) {
-      if (owner.tier === "medium" && tier === "heavy")
-        throw Error("Run the outer command as heavy");
       process.execve!(
         Bun.which(args[0]!) ?? args[0]!,
         args,
@@ -359,18 +644,23 @@ export async function main(
     "shell";
   const cwd = process.cwd();
   const threadId = process.env.T3_THREAD_ID?.trim();
+  const project = label(
+    cwd.split("/.workspaces/")[0]!.split("/").pop() || basename(cwd),
+  );
   const commandLine = formatCommandLine(args);
+  const statsPath = defaultStatsPath();
+  const signature = commandSignature(project, args);
+  const learnedPeakBytes = loadStats(statsPath)[signature]?.peakBytes;
   const entry: Job = {
     id,
     tier,
     agent,
-    project: label(
-      cwd.split("/.workspaces/")[0]!.split("/").pop() || basename(cwd),
-    ),
+    project,
     command: label(basename(args[0]!)),
     ...(commandLine ? { commandLine } : {}),
     cwd,
     ...(threadId ? { threadId } : {}),
+    ...(learnedPeakBytes ? { estimatedMemoryBytes: learnedPeakBytes } : {}),
     queued: Date.now(),
   };
   let signal = 0;
@@ -395,7 +685,7 @@ export async function main(
   try {
     let message = "";
     while (!signal) {
-      const reason = update((q) => {
+      const waitDisplay = update((q, sampled) => {
         let job = q.jobs.find((j) => j.id === id);
         if (!job) {
           job = entry;
@@ -403,51 +693,55 @@ export async function main(
         }
         const waiting = q.jobs.filter((j) => !j.started);
         const head = waiting[0]!;
-        const active = q.jobs.filter((j) => j.started).map((j) => j.tier);
-        if (q.pressure) return q.pressure;
         if (job !== head) {
-          // Only the oldest medium can fill a spare slot. Reserve the next turn for the head.
-          if (
-            head.tier !== "heavy" ||
-            head.bypassed ||
-            active.length !== 1 ||
-            active[0] !== "medium" ||
-            waiting.find((j) => j.tier === "medium") !== job
-          )
-            return "queue #" + (waiting.indexOf(job) + 1);
-          head.bypassed = true;
-        } else if (!admit(active, tier)) {
-          return "capacity";
+          job.waitReason = head.waitReason ?? "concurrency_limit";
+          return "queue #" + (waiting.indexOf(job) + 1);
+        }
+        const running = q.jobs.filter((j) => j.started);
+        const waitReason = admissionReason({
+          running,
+          candidateEstimatedMemoryBytes: job.estimatedMemoryBytes,
+          now: Date.now(),
+          memoryPressure: sampled.memory,
+          cpuPressure: sampled.cpu,
+          memAvailableBytes: sampled.memAvailableBytes,
+          sliceCurrentBytes: sampled.sliceCurrentBytes,
+          sliceHighBytes: sampled.sliceHighBytes,
+          maxConcurrent,
+          rampUpMs,
+        });
+        if (waitReason) {
+          job.waitReason = waitReason;
+          return waitReason;
         }
         job.started = Date.now();
+        delete job.waitReason;
         return "";
       });
-      if (!reason) break;
-      if (reason !== message)
-        console.error("workload: waiting for " + reason + " (workload status)");
-      message = reason;
-      await Bun.sleep(500);
+      if (!waitDisplay) break;
+      if (waitDisplay !== message)
+        console.error(
+          "workload: waiting for " + waitDisplay + " (workload status)",
+        );
+      message = waitDisplay;
+      const pollMs =
+        waitDisplay === "ramp_up" && rampUpMs > 0
+          ? Math.min(500, Math.max(50, Math.floor(rampUpMs / 2)))
+          : 500;
+      await Bun.sleep(pollMs);
     }
     if (signal) return 128 + signal;
-    const cpus = read("/proc/self/status")
-      .match(/Cpus_allowed_list:\s*([\d,-]+)/)?.[1]
-      ?.split(",")
-      .flatMap((range) => {
-        const [a, b = a] = range.split("-").map(Number);
-        return Array.from({ length: b! - a! + 1 }, (_, i) => a! + i);
-      });
-    const cmd =
-      tier === "heavy" && cpus && cpus.length > 6
-        ? ["taskset", "-c", cpus.slice(0, 6).join(","), ...args]
-        : args;
+    const niceBin = Bun.which("nice");
+    const startedAt = Date.now();
     // A supervisor keeps the lease if the CLI dies. Close it before a daemon can inherit it.
     child = Bun.spawn(
       [
+        ...(niceBin ? [niceBin, "-n", "10"] : []),
         "sh",
         "-c",
         'trap "exit 143" TERM; trap "exit 129" HUP; trap "exit 130" INT; "$@" 3>&-; exit $?',
         "workload",
-        ...cmd,
+        ...args,
       ],
       {
         detached: !supervised,
@@ -455,9 +749,22 @@ export async function main(
         env: { ...process.env, WORKLOAD_JOB: id },
       },
     );
+    let peakBytes = 0;
+    const rssSampler = setInterval(() => {
+      if (child?.pid) {
+        const rss = readTreeRssBytes(child.pid);
+        if (rss > peakBytes) peakBytes = rss;
+      }
+    }, 250);
     const heartbeat = setInterval(() => update(() => {}), 5000);
     const code = await child.exited;
     clearInterval(heartbeat);
+    clearInterval(rssSampler);
+    const rusageMaxRss = child.resourceUsage()?.maxRSS ?? 0;
+    if (rusageMaxRss > peakBytes) peakBytes = rusageMaxRss;
+    if (!signal && peakBytes > 0) {
+      recordCommandStat(statsPath, signature, peakBytes, Date.now() - startedAt);
+    }
     return signal ? 128 + signal : code;
   } finally {
     closeSync(lease);

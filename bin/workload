@@ -1,3 +1,4 @@
-#!/usr/bin/env bun
-import { main } from "../lib/workload.ts";
-process.exit(await main());
+#!/usr/bin/env sh
+set -eu
+dir=$(dirname "$(readlink -f "$0")")
+exec bun "$dir/../lib/workload.ts" -- "$@"
