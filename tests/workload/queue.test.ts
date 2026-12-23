@@ -6,7 +6,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { test, expect } from "bun:test";
-import { admit, pressure } from "../../lib/workload";
+import { admit, formatCommandLine, pressure } from "../../lib/workload";
 test("a heavy job runs alone", () => {
   expect(admit([], "heavy")).toBe(true);
   expect(admit(["heavy"], "medium")).toBe(false);
@@ -313,6 +313,8 @@ test("queue.json records cwd and optional trimmed threadId", async () => {
     expect(typeof first!.agent).toBe("string");
     expect(typeof first!.project).toBe("string");
     expect(first!.command).toBe("sh");
+    expect(typeof first!.commandLine).toBe("string");
+    expect(String(first!.commandLine)).toMatch(/^sh -c '/);
     expect(typeof first!.queued).toBe("number");
     expect(typeof first!.started).toBe("number");
 
@@ -328,5 +330,128 @@ test("queue.json records cwd and optional trimmed threadId", async () => {
     await Promise.all(children.map((child) => child.exited));
     rmSync(dir, { recursive: true, force: true });
     rmSync(workdir, { recursive: true, force: true });
+  }
+}, 10000);
+
+
+test("formatCommandLine quotes shell metacharacters and keeps simple args clean", () => {
+  expect(formatCommandLine(["bun", "test", "tests/workload"])).toBe(
+    "bun test tests/workload",
+  );
+  expect(
+    formatCommandLine(["rg", "-n", "hello world", "it's", "", "a;b"]),
+  ).toBe("rg -n 'hello world' 'it'\\''s' '' 'a;b'");
+});
+
+test("formatCommandLine redacts sensitive flags, env vars, headers, bearer tokens, and URL credentials", () => {
+  expect(
+    formatCommandLine([
+      "curl",
+      "--token",
+      "tok123",
+      "--password=pw123",
+      "--secret",
+      "sec123",
+      "--api-key",
+      "ak123",
+      "--apikey=ak456",
+      "--auth",
+      "auth123",
+      "-H",
+      "Authorization: Bearer eyJhbGciOi.payload.sig",
+      "https://alice:hunter2@example.com/api",
+    ]),
+  ).toBe(
+    "curl --token [REDACTED] --password=[REDACTED] --secret [REDACTED] --api-key [REDACTED] --apikey=[REDACTED] --auth [REDACTED] -H 'Authorization: Bearer [REDACTED]' https://[REDACTED]@example.com/api",
+  );
+
+  expect(
+    formatCommandLine([
+      "env",
+      "NODE_ENV=test",
+      "KEY=k1",
+      "TOKEN=t1",
+      "SECRET=s1",
+      "PASSWORD=p1",
+      "AUTHORIZATION=Bearer abc",
+      "GITHUB_TOKEN=ghp_123",
+      "bun",
+      "test",
+    ]),
+  ).toBe(
+    "env NODE_ENV=test KEY=[REDACTED] TOKEN=[REDACTED] SECRET=[REDACTED] PASSWORD=[REDACTED] AUTHORIZATION=[REDACTED] GITHUB_TOKEN=[REDACTED] bun test",
+  );
+
+  expect(
+    formatCommandLine(["ssh", "ssh://git@github.com/org/repo"]),
+  ).toBe("ssh ssh://git@github.com/org/repo");
+
+  expect(
+    formatCommandLine([
+      "sh",
+      "-c",
+      "API_KEY=secret123 curl --token tok999 https://u:p@host.test/v1",
+    ]),
+  ).toBe(
+    "sh -c 'API_KEY=[REDACTED] curl --token [REDACTED] https://[REDACTED]@host.test/v1'",
+  );
+});
+
+test("formatCommandLine redacts -p only for password-taking commands", () => {
+  expect(formatCommandLine(["mysql", "-u", "root", "-p", "s3cr3t"])).toBe(
+    "mysql -u root -p [REDACTED]",
+  );
+  expect(formatCommandLine(["mysql", "-ps3cr3t"])).toBe("mysql -p[REDACTED]");
+  expect(
+    formatCommandLine(["docker", "login", "-u", "alice", "-p", "s3cr3t"]),
+  ).toBe("docker login -u alice -p [REDACTED]");
+  expect(formatCommandLine(["cargo", "test", "-p", "my-crate"])).toBe(
+    "cargo test -p my-crate",
+  );
+  expect(
+    formatCommandLine(["docker", "run", "-p", "8080:80", "nginx"]),
+  ).toBe("docker run -p 8080:80 nginx");
+  expect(
+    formatCommandLine(["curl", "-u", "alice:s3cr3t", "https://example.com"]),
+  ).toBe("curl -u alice:[REDACTED] https://example.com");
+});
+
+test("formatCommandLine truncates long command lines cleanly", () => {
+  const longArg = "a".repeat(600);
+  const formatted = formatCommandLine(["echo", longArg]);
+  expect(formatted.length).toBe(512);
+  expect(formatted.endsWith("…")).toBe(true);
+});
+
+test("queue.json records sanitized commandLine while preserving command", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  const child = Bun.spawn(
+    [
+      process.execPath,
+      import.meta.dir + "/fixture.ts",
+      "medium",
+      "--",
+      "sh",
+      "-c",
+      `TOKEN=supersecret echo ready; while ! test -e ${dir}/rel; do sleep 0.05; done`,
+    ],
+    {
+      env: { ...process.env, TEST_QUEUE: dir, WORKLOAD_KEEP_SESSION: "0" },
+      stderr: "pipe",
+    },
+  );
+  try {
+    expect((await child.stdout.getReader().read()).value).toBeDefined();
+    const queue = JSON.parse(readFileSync(dir + "/queue.json", "utf8")) as {
+      jobs: Array<Record<string, unknown>>;
+    };
+    expect(queue.jobs).toHaveLength(1);
+    expect(queue.jobs[0]!.command).toBe("sh");
+    expect(String(queue.jobs[0]!.commandLine)).toContain("TOKEN=[REDACTED]");
+    expect(String(queue.jobs[0]!.commandLine)).not.toContain("supersecret");
+  } finally {
+    writeFileSync(dir + "/rel", "");
+    await child.exited;
+    rmSync(dir, { recursive: true, force: true });
   }
 }, 10000);

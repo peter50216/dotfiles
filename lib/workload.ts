@@ -19,6 +19,7 @@ type Job = {
   agent: string;
   project: string;
   command: string;
+  commandLine?: string;
   cwd: string;
   threadId?: string;
   queued: number;
@@ -81,6 +82,193 @@ export function admit(active: Tier[], next: Tier) {
 
 function label(value: string) {
   return value.replace(/[^a-zA-Z0-9_.-]/g, "_").slice(0, 64) || "unknown";
+}
+
+const REDACTED = "[REDACTED]";
+const MAX_COMMAND_LINE_LENGTH = 512;
+
+const SENSITIVE_KEY_RE =
+  /(?:^|_)(?:key|token|secret|pass(?:word|wd|phrase)?|auth(?:orization)?|api_?key|credentials?|cookie)$|(?:token|secret|password|passwd|passphrase|api_?key|private_?key|access_?key|signing_?key|authorization)/i;
+
+const SENSITIVE_FLAG_RE =
+  /^--(?!no-)(?:.*[-_])?(?:token|pass(?:word|wd|phrase)?|secret|api[-_]?key|private[-_]?key|access[-_]?key|signing[-_]?key|auth(?:orization)?|credentials?|bearer)$/i;
+
+const PASSWORD_DASH_P_COMMANDS = new Set([
+  "mysql",
+  "mariadb",
+  "mysqldump",
+  "mysqladmin",
+  "sshpass",
+  "unzip",
+  "zip",
+  "7z",
+  "7za",
+  "7zz",
+  "gpg",
+  "gpg2",
+  "htpasswd",
+  "mosquitto_pub",
+  "mosquitto_sub",
+  "smbclient",
+]);
+
+const LOGIN_SUBCOMMAND_TOOLS = new Set([
+  "docker",
+  "podman",
+  "nerdctl",
+  "helm",
+  "oras",
+  "skopeo",
+]);
+
+function usesPasswordDashP(args: string[], index: number) {
+  const cmd = basename(args[0] ?? "");
+  if (PASSWORD_DASH_P_COMMANDS.has(cmd)) return true;
+  if (LOGIN_SUBCOMMAND_TOOLS.has(cmd)) {
+    return args.slice(1, index).includes("login");
+  }
+  return false;
+}
+
+function redactInlineSecrets(value: string) {
+  let out = value;
+  // URL credentials: scheme://user:pass@host -> scheme://[REDACTED]@host
+  out = out.replace(
+    /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/\s@'"]+:[^/\s@'"]*(@)/g,
+    `$1${REDACTED}$2`,
+  );
+  // HTTP auth/API key headers (e.g. Authorization: Bearer ..., X-API-Key: ...)
+  out = out.replace(
+    /(\b(?:proxy-)?authorization|\bx-(?:api-key|auth-token|access-token)|\bcookie)(\s*:\s*)(?:(Bearer|Basic)(\s+))?([^\r\n'"]+)/gi,
+    (_m, header, colon, scheme, ws) =>
+      scheme
+        ? `${header}${colon}${scheme}${ws}${REDACTED}`
+        : `${header}${colon}${REDACTED}`,
+  );
+  // Bearer / Basic tokens
+  out = out.replace(/\b(Bearer|Basic)(\s+)([^\s'"]+)/gi, `$1$2${REDACTED}`);
+  // Inline --flag=value or --flag value inside shell strings
+  out = out.replace(
+    /(--[A-Za-z0-9_-]+)=("[^"]*"|'[^']*'|[^\s;|&]+)/g,
+    (m, flag) => (SENSITIVE_FLAG_RE.test(flag) ? `${flag}=${REDACTED}` : m),
+  );
+  out = out.replace(
+    /(--[A-Za-z0-9_-]+)(\s+)("[^"]*"|'[^']*'|[^\s;|&]+)/g,
+    (m, flag, ws) =>
+      SENSITIVE_FLAG_RE.test(flag) ? `${flag}${ws}${REDACTED}` : m,
+  );
+  // Inline ENV=VALUE assignments
+  out = out.replace(
+    /(^|[\s;|&])([A-Za-z_][A-Za-z0-9_]*)=("[^"]*"|'[^']*'|[^\s;|&]+)/g,
+    (m, prefix, key) =>
+      SENSITIVE_KEY_RE.test(key) ? `${prefix}${key}=${REDACTED}` : m,
+  );
+  return out;
+}
+
+function quoteShellArg(arg: string) {
+  const singleLine = arg.replace(/\r?\n/g, " ");
+  if (singleLine === "") return "''";
+  if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(singleLine.replaceAll(REDACTED, "R"))) {
+    return singleLine;
+  }
+  return "'" + singleLine.replace(/'/g, "'\\''") + "'";
+}
+
+export function formatCommandLine(
+  args: string[],
+  maxLength = MAX_COMMAND_LINE_LENGTH,
+) {
+  const cmd = basename(args[0] ?? "");
+  const sanitized: string[] = [];
+  let redactNext = false;
+  let redactNextUserPass = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (redactNext) {
+      sanitized.push(REDACTED);
+      redactNext = false;
+      continue;
+    }
+    if (redactNextUserPass) {
+      const colon = arg.indexOf(":");
+      sanitized.push(
+        colon >= 0
+          ? `${arg.slice(0, colon)}:${REDACTED}`
+          : redactInlineSecrets(arg),
+      );
+      redactNextUserPass = false;
+      continue;
+    }
+
+    // Standalone "Bearer <token>" across two args
+    if (/^bearer$/i.test(arg) && i + 1 < args.length) {
+      sanitized.push(arg);
+      redactNext = true;
+      continue;
+    }
+
+    // Password-taking -p / -p<value> for applicable tools
+    if (usesPasswordDashP(args, i)) {
+      if (arg === "-p") {
+        sanitized.push(arg);
+        redactNext = true;
+        continue;
+      }
+      if (arg.startsWith("-p") && arg.length > 2) {
+        sanitized.push(`-p${REDACTED}`);
+        continue;
+      }
+    }
+
+    // redis-cli -a <password>
+    if (cmd === "redis-cli" && arg === "-a") {
+      sanitized.push(arg);
+      redactNext = true;
+      continue;
+    }
+
+    // -u / --user / --proxy-user user:pass
+    if (arg === "-u" || arg === "--user" || arg === "--proxy-user") {
+      sanitized.push(arg);
+      redactNextUserPass = true;
+      continue;
+    }
+    const userEq = /^(--(?:proxy-)?user)=([^:]+):(.*)$/.exec(arg);
+    if (userEq) {
+      sanitized.push(`${userEq[1]}=${userEq[2]}:${REDACTED}`);
+      continue;
+    }
+
+    // Long sensitive flags: --token=val or --token val
+    const flagEq = /^(--[A-Za-z0-9_-]+)=(.*)$/.exec(arg);
+    if (flagEq && SENSITIVE_FLAG_RE.test(flagEq[1]!)) {
+      sanitized.push(`${flagEq[1]}=${REDACTED}`);
+      continue;
+    }
+    if (SENSITIVE_FLAG_RE.test(arg)) {
+      sanitized.push(arg);
+      redactNext = true;
+      continue;
+    }
+
+    // Top-level KEY=VALUE assignment (skip full-arg redaction for shell -c scripts)
+    const isShellScriptArg = i > 0 && /^-[A-Za-z]*c$/.test(args[i - 1]!);
+    const envEq = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(arg);
+    if (!isShellScriptArg && envEq && SENSITIVE_KEY_RE.test(envEq[1]!)) {
+      sanitized.push(`${envEq[1]}=${REDACTED}`);
+      continue;
+    }
+
+    sanitized.push(redactInlineSecrets(arg));
+  }
+
+  const line = sanitized.map(quoteShellArg).join(" ");
+  if (maxLength > 0 && line.length > maxLength) {
+    return line.slice(0, maxLength - 1) + "…";
+  }
+  return line;
 }
 
 export async function main(
@@ -171,6 +359,7 @@ export async function main(
     "shell";
   const cwd = process.cwd();
   const threadId = process.env.T3_THREAD_ID?.trim();
+  const commandLine = formatCommandLine(args);
   const entry: Job = {
     id,
     tier,
@@ -179,6 +368,7 @@ export async function main(
       cwd.split("/.workspaces/")[0]!.split("/").pop() || basename(cwd),
     ),
     command: label(basename(args[0]!)),
+    ...(commandLine ? { commandLine } : {}),
     cwd,
     ...(threadId ? { threadId } : {}),
     queued: Date.now(),
