@@ -3,8 +3,9 @@
 Run `bin/workload` with Bun on Linux. The command needs util-linux and glibc.
 All clients must share the same user ID and the same `/tmp` directory.
 
-- Run a queued build or test with `workload -- mise run check` (or `workload run -- ...`, recorded as `tier: "auto"`).
-- Legacy `workload heavy -- ...` and `workload medium -- ...` remain accepted aliases for backwards compatibility.
+- Run a queued build or test with `workload -- mise run check`. You can also use `workload run -- ...`.
+- The deprecated `heavy` and `medium` aliases still work and have no effect. All forms record `tier: "auto"` in `queue.json`.
+- `workload status` omits the tier.
 - For the queue order and the reason for a pause, use `workload status`.
 - To cancel a request, interrupt the original command. Do not submit a duplicate.
 - Run editors, searches and long-lived servers outside the queue.
@@ -23,16 +24,31 @@ Jobs are admitted in FIFO order:
   - CPU headroom is available (`cpu_pressure`): 1-minute load average is below `max(2, floor(nproc * 0.70))` and CPU PSI `some avg10 < 20%`, preserving thermal and interactive headroom on `fw-dev`.
   - Learned memory budget fits (`memory_budget`): `MemAvailable` minus the candidate job's learned `estimatedMemoryBytes` and any unmaterialized budget of recently started running jobs stays at or above the 4 GiB floor (and within 95% of the agent slice `memory.high`).
 
-### Peak memory learning
+### Memory and duration estimates
 
-Completed jobs record their peak RSS (sampled across the process tree plus `getrusage` `maxRSS`) and duration in `~/.cache/workload/stats.json` (overridable with `WORKLOAD_STATS_PATH`), keyed by `<project>::<command signature>` without ephemeral file paths or secrets. When a command has no history yet, admission falls back to the staggered ramp-up window and live memory/CPU pressure checks.
+The queue stores command history in `~/.cache/workload/stats.json`. To change the path, set `WORKLOAD_STATS_PATH`.
+Each key has the form `<project>::<command signature>`. The signature excludes temporary file paths and secrets.
+The project label in the key and in `queue.json` comes from the current directory name, with two exceptions.
+
+- In `/.t3/worktrees/<repo>/<worktree>` and its subdirectories, the label is `<repo>`.
+- In `<repo>/.workspaces/<workspace>` and its subdirectories, the label is the directory name before `.workspaces`.
+
+Each run with a positive peak RSS updates `peakBytes`, `samples`, and `updatedAt`, even if the command exits with a nonzero code.
+The queue measures peak RSS from the process tree and `getrusage` `maxRSS`. If a signal interrupts the run, the queue skips the sample.
+Only successful runs update `avgDurationMs`. The first success sets the average. Each subsequent success contributes 30% of the new average.
+
+When a job enters the queue, `queue.json` can include two estimates from the same history entry.
+
+- `estimatedMemoryBytes` comes from `peakBytes`. Without history, admission uses the ramp-up window and live memory and CPU pressure checks.
+- `estimatedDurationMs` comes from `avgDurationMs`, rounded to the nearest millisecond with a minimum of 1 ms.
+  The queue omits this field if the average is missing, non-finite, zero, or negative. Duration does not affect admission.
 
 Nested commands reuse the outer slot.
 
 The queue uses advisory locks. Commands outside the queue do not observe these limits.
 The supervisor holds the slot until the foreground command exits, even if the CLI dies.
 The private directory `/tmp/workload-<uid>` holds the locks and the status file.
-The status file records a sanitized, truncated command line, optional `estimatedMemoryBytes`, and `waitReason`. T3 ignores samples older than 20 seconds.
+The status file also records a sanitized, truncated command line and `waitReason` for jobs that wait. T3 ignores samples older than 20 seconds.
 
 If a runner controls all process groups in its session, set `WORKLOAD_KEEP_SESSION=1`.
 The runner must signal the whole session on cancellation.

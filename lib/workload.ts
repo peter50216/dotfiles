@@ -14,7 +14,7 @@ import {
 import { cpus, homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-export type Tier = "auto" | "heavy" | "medium";
+export type Tier = "auto";
 export type WaitReason =
   | "ramp_up"
   | "memory_budget"
@@ -33,6 +33,7 @@ type Job = {
   queued: number;
   started?: number;
   estimatedMemoryBytes?: number;
+  estimatedDurationMs?: number;
   waitReason?: WaitReason;
 };
 type Queue = { jobs: Job[]; pressure: string; updated: number };
@@ -211,28 +212,16 @@ export function parseCli(
   | { kind: "status" }
   | { kind: "run"; tier: Tier; args: string[] }
   | { kind: "usage" } {
-  const [first, second, ...rest] = argv;
-  if (first === "status" && second === undefined) {
+  const first = argv[0];
+  if (first === "status" && argv.length === 1) {
     return { kind: "status" };
   }
-  if (first === "--") {
-    const args = argv.slice(1);
-    return args.length
-      ? { kind: "run", tier: "auto", args }
-      : { kind: "usage" };
+  const separator =
+    first === "run" || first === "heavy" || first === "medium" ? 1 : 0;
+  if (argv[separator] !== "--" || argv.length <= separator + 1) {
+    return { kind: "usage" };
   }
-  if (
-    (first === "run" || first === "heavy" || first === "medium") &&
-    second === "--" &&
-    rest.length
-  ) {
-    return {
-      kind: "run",
-      tier: first === "run" ? "auto" : first,
-      args: rest,
-    };
-  }
-  return { kind: "usage" };
+  return { kind: "run", tier: "auto", args: argv.slice(separator + 1) };
 }
 
 const SHELL_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "fish"]);
@@ -246,6 +235,11 @@ function isSignatureToken(token: string) {
   // Avoid ephemeral file names (e.g. foo.test.ts) while allowing script names like check:changed
   if (/\.[a-z0-9]{1,5}$/i.test(token)) return false;
   return true;
+}
+
+export function deriveProjectLabel(cwd: string) {
+  const repo = /\/\.t3\/worktrees\/([^/]+)\/[^/]+/.exec(cwd)?.[1];
+  return label(repo ?? basename(cwd.split("/.workspaces/")[0]!));
 }
 
 export function commandSignature(project: string, args: string[]) {
@@ -284,11 +278,15 @@ export function loadStats(statsPath: string): StatsStore {
   }
 }
 
+function hasDuration(value: number | undefined): value is number {
+  return value !== undefined && Number.isFinite(value) && value > 0;
+}
+
 export function recordCommandStat(
   statsPath: string,
   signature: string,
   peakBytes: number,
-  durationMs: number,
+  durationMs: number | undefined,
   now = Date.now(),
 ): CommandStat | undefined {
   if (!(peakBytes > 0) || !Number.isFinite(peakBytes)) return undefined;
@@ -296,24 +294,24 @@ export function recordCommandStat(
     mkdirSync(dirname(statsPath), { recursive: true, mode: 0o700 });
     const store = loadStats(statsPath);
     const prev = store[signature];
-    const next: CommandStat = prev
-      ? {
-          // Adapt immediately to higher spikes; decay slowly on lighter runs.
-          peakBytes: Math.round(
-            Math.max(peakBytes, prev.peakBytes * 0.9 + peakBytes * 0.1),
-          ),
-          avgDurationMs: Math.round(
-            prev.avgDurationMs * 0.7 + Math.max(0, durationMs) * 0.3,
-          ),
-          samples: prev.samples + 1,
-          updatedAt: now,
-        }
-      : {
-          peakBytes: Math.round(peakBytes),
-          avgDurationMs: Math.round(Math.max(0, durationMs)),
-          samples: 1,
-          updatedAt: now,
-        };
+    const previousDuration = prev?.avgDurationMs;
+    let avgDurationMs = hasDuration(previousDuration) ? previousDuration : 0;
+    if (hasDuration(durationMs)) {
+      avgDurationMs = Math.round(
+        avgDurationMs ? avgDurationMs * 0.7 + durationMs * 0.3 : durationMs,
+      );
+    }
+    const next: CommandStat = {
+      // Adopt higher peaks immediately and decay slowly on lighter runs.
+      peakBytes: Math.round(
+        prev
+          ? Math.max(peakBytes, prev.peakBytes * 0.9 + peakBytes * 0.1)
+          : peakBytes,
+      ),
+      avgDurationMs,
+      samples: (prev?.samples ?? 0) + 1,
+      updatedAt: now,
+    };
     store[signature] = next;
     const tmp = `${statsPath}.${crypto.randomUUID()}.tmp`;
     writeFileSync(tmp, JSON.stringify(store, null, 2) + "\n");
@@ -553,9 +551,7 @@ export async function main(
 ) {
   const parsed = parseCli(process.argv.slice(2));
   if (parsed.kind === "usage") {
-    console.error(
-      "usage: workload status | workload [run|heavy|medium] -- command [args...]",
-    );
+    console.error("usage: workload status | workload [run] -- command [args...]");
     return 2;
   }
   const maxConcurrent = parseEnvInt(
@@ -612,7 +608,6 @@ export async function main(
     for (const j of q.jobs)
       console.log(
         j.started ? "RUNNING" : "WAIT #" + ++position,
-        j.tier,
         j.agent,
         j.project,
         j.command,
@@ -644,13 +639,12 @@ export async function main(
     "shell";
   const cwd = process.cwd();
   const threadId = process.env.T3_THREAD_ID?.trim();
-  const project = label(
-    cwd.split("/.workspaces/")[0]!.split("/").pop() || basename(cwd),
-  );
+  const project = deriveProjectLabel(cwd);
   const commandLine = formatCommandLine(args);
   const statsPath = defaultStatsPath();
   const signature = commandSignature(project, args);
-  const learnedPeakBytes = loadStats(statsPath)[signature]?.peakBytes;
+  const { peakBytes: estimatedMemoryBytes, avgDurationMs } =
+    loadStats(statsPath)[signature] ?? {};
   const entry: Job = {
     id,
     tier,
@@ -660,7 +654,10 @@ export async function main(
     ...(commandLine ? { commandLine } : {}),
     cwd,
     ...(threadId ? { threadId } : {}),
-    ...(learnedPeakBytes ? { estimatedMemoryBytes: learnedPeakBytes } : {}),
+    ...(estimatedMemoryBytes ? { estimatedMemoryBytes } : {}),
+    ...(hasDuration(avgDurationMs)
+      ? { estimatedDurationMs: Math.max(1, Math.round(avgDurationMs)) }
+      : {}),
     queued: Date.now(),
   };
   let signal = 0;
@@ -763,7 +760,8 @@ export async function main(
     const rusageMaxRss = child.resourceUsage()?.maxRSS ?? 0;
     if (rusageMaxRss > peakBytes) peakBytes = rusageMaxRss;
     if (!signal && peakBytes > 0) {
-      recordCommandStat(statsPath, signature, peakBytes, Date.now() - startedAt);
+      const durationMs = code === 0 ? Date.now() - startedAt : undefined;
+      recordCommandStat(statsPath, signature, peakBytes, durationMs);
     }
     return signal ? 128 + signal : code;
   } finally {

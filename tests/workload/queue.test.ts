@@ -1,4 +1,5 @@
 import {
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -10,6 +11,7 @@ import {
   admissionReason,
   commandSignature,
   cpuPressure,
+  deriveProjectLabel,
   formatCommandLine,
   loadStats,
   MEM_FLOOR_BYTES,
@@ -18,33 +20,34 @@ import {
   recordCommandStat,
 } from "../../lib/workload";
 
-test("parseCli supports tierless --, run --, and legacy heavy/medium aliases", () => {
+test("parseCli normalizes all run forms and preserves command arguments", () => {
   expect(parseCli(["status"])).toEqual({ kind: "status" });
-  expect(parseCli(["--", "bun", "test"])).toEqual({
-    kind: "run",
-    tier: "auto",
-    args: ["bun", "test"],
-  });
-  expect(parseCli(["run", "--", "bun", "test"])).toEqual({
-    kind: "run",
-    tier: "auto",
-    args: ["bun", "test"],
-  });
-  expect(parseCli(["heavy", "--", "bun", "test"])).toEqual({
-    kind: "run",
-    tier: "heavy",
-    args: ["bun", "test"],
-  });
-  expect(parseCli(["medium", "--", "bun", "test"])).toEqual({
-    kind: "run",
-    tier: "medium",
-    args: ["bun", "test"],
-  });
+  const args = ["bun", "test", "--", "heavy", "medium", "two words"];
+  for (const prefix of [[], ["run"], ["heavy"], ["medium"]]) {
+    expect(parseCli([...prefix, "--", ...args])).toEqual({
+      kind: "run",
+      tier: "auto",
+      args,
+    });
+    expect(parseCli([...prefix, "--"])).toEqual({ kind: "usage" });
+    expect(parseCli([...prefix, ...args])).toEqual({ kind: "usage" });
+  }
   expect(parseCli([])).toEqual({ kind: "usage" });
-  expect(parseCli(["--"])).toEqual({ kind: "usage" });
-  expect(parseCli(["run", "--"])).toEqual({ kind: "usage" });
   expect(parseCli(["invalid", "--", "true"])).toEqual({ kind: "usage" });
   expect(parseCli(["status", "extra"])).toEqual({ kind: "usage" });
+});
+
+test("deriveProjectLabel shares the repo label across jj and T3 worktrees", () => {
+  const repo = "/home/peter/projects/t3code";
+  const jj = repo + "/.workspaces/feature";
+  const t3 = "/home/peter/.t3/worktrees/t3code/t3-32d52be0-5478354814ec96d4";
+  for (const cwd of [repo, jj, jj + "/apps/server", t3, t3 + "/apps/server"]) {
+    expect(deriveProjectLabel(cwd)).toBe("t3code");
+  }
+  expect(deriveProjectLabel(repo + "/apps/server")).toBe("server");
+  expect(deriveProjectLabel("/projects/my repo/.workspaces/test")).toBe(
+    "my_repo",
+  );
 });
 
 test("memory, PSI and the agent slice can each pause admission", () => {
@@ -209,6 +212,7 @@ test("commandSignature produces stable secret-free keys and recordCommandStat pe
       200,
     );
     expect(second!.peakBytes).toBe(2_000_000_000);
+    expect(second!.avgDurationMs).toBe(5600);
     expect(second!.samples).toBe(2);
     // Lighter run decays slowly (0.9 * 2e9 + 0.1 * 1e9 = 1.9e9)
     const third = recordCommandStat(
@@ -221,6 +225,95 @@ test("commandSignature produces stable secret-free keys and recordCommandStat pe
     expect(third!.peakBytes).toBe(1_900_000_000);
     expect(third!.samples).toBe(3);
     expect(loadStats(statsPath)["t3code::vp test"]).toEqual(third);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the first success sets the duration after a failed run", () => {
+  const dir = mkdtempSync("/tmp/workload-stats-");
+  const path = dir + "/stats.json";
+  const sig = "t3code::bun test";
+  try {
+    expect(recordCommandStat(path, sig, 100, undefined, 10)).toEqual({
+      peakBytes: 100,
+      avgDurationMs: 0,
+      samples: 1,
+      updatedAt: 10,
+    });
+    expect(recordCommandStat(path, sig, 200, 5000, 20)).toEqual({
+      peakBytes: 200,
+      avgDurationMs: 5000,
+      samples: 2,
+      updatedAt: 20,
+    });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("T3 jobs share estimates and a non-zero exit updates only peak memory", async () => {
+  const dir = mkdtempSync("/tmp/workload-test-");
+  const cwd = dir + "/.t3/worktrees/t3code/t3-abcdef/apps/server";
+  const statsPath = dir + "/stats.json";
+  const sig = "t3code::sh";
+  try {
+    mkdirSync(cwd, { recursive: true });
+    for (const [raw, expected] of [
+      ["5000.6", 5001],
+      ["0.2", 1],
+      ["0", undefined],
+      ["-1", undefined],
+      ["1e999", undefined],
+      [undefined, undefined],
+    ] as const) {
+      // JSON.parse reads 1e999 as Infinity.
+      const duration = raw ? `,"avgDurationMs":${raw}` : "";
+      writeFileSync(
+        statsPath,
+        `{"${sig}":{"peakBytes":1,"samples":2,"updatedAt":10${duration}}}`,
+      );
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          import.meta.dir + "/fixture.ts",
+          "--",
+          "--",
+          "sh",
+          "-c",
+          "echo ready; read release; exit 42",
+        ],
+        {
+          cwd,
+          env: {
+            ...process.env,
+            TEST_QUEUE: dir,
+            WORKLOAD_STATS_PATH: statsPath,
+          },
+          stdin: "pipe",
+        },
+      );
+      try {
+        expect((await child.stdout.getReader().read()).value).toBeDefined();
+        const [job] = JSON.parse(readFileSync(dir + "/queue.json", "utf8")).jobs;
+        expect(job.project).toBe("t3code");
+        expect(job.estimatedMemoryBytes).toBe(1);
+        if (expected === undefined) {
+          expect(job).not.toHaveProperty("estimatedDurationMs");
+        } else {
+          expect(job.estimatedDurationMs).toBe(expected);
+        }
+      } finally {
+        child.stdin.end();
+        await child.exited;
+      }
+      expect(child.exitCode).toBe(42);
+      const stat = loadStats(statsPath)[sig]!;
+      expect(stat.peakBytes).toBeGreaterThan(1);
+      expect(stat.samples).toBe(3);
+      expect(stat.updatedAt).toBeGreaterThan(10);
+      expect(stat.avgDurationMs).toBe(expected === undefined ? 0 : Number(raw));
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -264,6 +357,7 @@ test("FIFO, cancellation, nested execution and exit status", async () => {
     expect((await last.stderr.getReader().read()).value).toBeDefined();
     const status = await new Response(run("status").stdout).text();
     expect(status).toContain("WAIT #2");
+    expect(status).not.toMatch(/^(?:RUNNING|WAIT #\d+) (?:auto|heavy|medium) /m);
     cancelled.kill("SIGTERM");
     expect(await cancelled.exited).toBe(143);
     expect(existsSync(dir + "/last")).toBe(false);
@@ -321,7 +415,7 @@ test("a killed CLI leaves the slot with its foreground command", async () => {
   }
 }, 10000);
 
-test("tierless and legacy aliases run concurrently up to maxConcurrent and emit tier auto/heavy/medium", async () => {
+test("all run forms use the auto tier and share the concurrency limit", async () => {
   const dir = mkdtempSync("/tmp/workload-test-");
   const cli = [process.execPath, import.meta.dir + "/fixture.ts", "--"];
   const run = (prefix: string[]) =>
@@ -375,12 +469,7 @@ test("tierless and legacy aliases run concurrently up to maxConcurrent and emit 
       jobs: Array<{ tier: string; started?: number; waitReason?: string }>;
     };
     expect(queue.jobs).toHaveLength(5);
-    expect(queue.jobs.slice(0, 4).map((j) => j.tier)).toEqual([
-      "heavy",
-      "auto",
-      "auto",
-      "medium",
-    ]);
+    expect(queue.jobs.every((j) => j.tier === "auto")).toBe(true);
     expect(
       queue.jobs.slice(0, 4).every((j) => typeof j.started === "number"),
     ).toBe(true);
@@ -509,9 +598,10 @@ test("memory pressure pauses idle queue; CPU saturation and memory_budget pause 
     const sig = Object.keys(learned).find((k) => k.endsWith("::sh"));
     expect(sig).toBeDefined();
     expect(learned[sig!]!.peakBytes).toBeGreaterThan(0);
+    expect(learned[sig!]!.avgDurationMs).toBeGreaterThan(0);
 
     // Seed a 3 GiB learned peak and 5 GiB MemAvailable -> 2nd job blocked by memory_budget
-    recordCommandStat(statsPath, sig!, 3 * 1024 ** 3, 1000);
+    const seeded = recordCommandStat(statsPath, sig!, 3 * 1024 ** 3, 1000);
     writeFileSync(
       dir + "/mem-available-bytes",
       String(MEM_FLOOR_BYTES + 1024 ** 3),
@@ -529,12 +619,15 @@ test("memory pressure pauses idle queue; CPU saturation and memory_budget pause 
     const queue = JSON.parse(readFileSync(dir + "/queue.json", "utf8")) as {
       jobs: Array<{
         estimatedMemoryBytes?: number;
+        estimatedDurationMs?: number;
         waitReason?: string;
         started?: number;
       }>;
     };
     expect(queue.jobs[0]!.estimatedMemoryBytes).toBe(3 * 1024 ** 3);
     expect(queue.jobs[1]!.estimatedMemoryBytes).toBe(3 * 1024 ** 3);
+    expect(queue.jobs[0]!.estimatedDurationMs).toBe(seeded!.avgDurationMs);
+    expect(queue.jobs[1]!.estimatedDurationMs).toBe(seeded!.avgDurationMs);
     expect(queue.jobs[1]!.waitReason).toBe("memory_budget");
 
     // Increasing MemAvailable allows the 4th job to start concurrently
@@ -662,6 +755,7 @@ test("TERM retains the slot until the command finishes cleanup", async () => {
     first.kill("SIGTERM");
     expect(await first.exited).toBe(143);
     expect(existsSync(dir + "/clean")).toBe(true);
+    expect(existsSync(dir + "/stats.json")).toBe(false);
   } finally {
     writeFileSync(dir + "/release", "");
     await first.exited;
@@ -720,9 +814,10 @@ test("queue.json records cwd and optional trimmed threadId", async () => {
 
     const [first, second, third] = queue.jobs;
     expect(first!.cwd).toBe(workdir);
+    expect(first).not.toHaveProperty("estimatedDurationMs");
     expect(first!.threadId).toBe("thread-123");
     expect(typeof first!.id).toBe("string");
-    expect(first!.tier).toBe("medium");
+    expect(first!.tier).toBe("auto");
     expect(typeof first!.agent).toBe("string");
     expect(typeof first!.project).toBe("string");
     expect(first!.command).toBe("sh");
