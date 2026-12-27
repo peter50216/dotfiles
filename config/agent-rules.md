@@ -104,6 +104,11 @@ Decode it with this layout, one syllable at a time:
   (Taiwan Traditional, full-width punctuation), then answer it. If a run
   does not decode to anything sensible, say so and ask.
 
+## Branch workflow
+
+- To sync or integrate branches, use rebase and fast-forward only.
+- Do not create a merge commit unless the user explicitly requests a merge.
+
 ## GitHub access
 
 - Use the built-in T3 Code tools first for GitHub tasks, including pull
