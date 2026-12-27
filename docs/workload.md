@@ -52,3 +52,28 @@ The status file also records a sanitized, truncated command line and `waitReason
 
 If a runner controls all process groups in its session, set `WORKLOAD_KEEP_SESSION=1`.
 The runner must signal the whole session on cancellation.
+
+## Memory limits and teardown
+
+Use `workload -- command args...`. With a systemd user manager, each outer
+job gets a transient `workload-<id>.scope` with `MemoryMax=6G` by default.
+
+- Use `workload --mem 4G -- command` or `workload --mem 10G -- command` to change the limit.
+  Use a positive integer in bytes or add K, M, G or T.
+- Use `workload --mem none -- command` or `workload --no-mem-limit -- command`
+  to omit the limit on the scope.
+- Set the limit on the outer job. Nested commands share its scope and limit.
+
+The scope inherits the caller's slice. In T3, the limits of
+`app-t3code-agents.slice` and its child slices still apply to all their jobs.
+A larger scope limit cannot increase the parent budget. Memory estimates
+control admission independently of the kernel limit.
+
+On normal exit, SIGINT, SIGTERM or SIGHUP, the CLI stops the scope before
+it releases the slot. This includes background processes in that scope,
+even in other sessions. SIGKILL prevents CLI cleanup. Processes that move
+to other units are outside the scope. See `fw guide catches` for Chrome.
+
+Without the user manager or systemd tools, the CLI warns and uses its
+process group without a scope limit. Check `fw doctor` outside the sandbox.
+If scope creation fails after the probe, the CLI does not retry the command.

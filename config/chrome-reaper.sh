@@ -60,18 +60,31 @@ for proc in /proc/[0-9]*; do
     echo "idle: $what; stopping it if still idle next run"
     continue
   fi
+  unit=
+  if [[ $(cat "$proc/cgroup" 2>/dev/null) =~ ^0::.*[/](local-chromium-[a-zA-Z0-9_.@:-]+[.](service|scope))(/|$) ]]; then
+    unit=${BASH_REMATCH[1]}
+    what+=" in $unit"
+  fi
   if $dry_run; then
     echo "would stop: $what"
     continue
   fi
 
   echo "stopping: $what, orphaned with no CDP connection on two runs in a row"
-  kill -TERM "$pid" 2>/dev/null || true
-  for _ in {1..20}; do
-    kill -0 "$pid" 2>/dev/null || break
-    sleep 0.5
-  done
-  kill -KILL "$pid" 2>/dev/null || true
+  if [[ -n $unit ]]; then
+    if ! systemctl --user stop "$unit"; then
+      echo "cannot stop $unit, keeping its profile" >&2
+      echo "$pid $starttime" >>"$next"
+      continue
+    fi
+  else
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in {1..20}; do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
   if [[ $profile == /tmp/?* && $profile != *..* && -d $profile && -O $profile ]]; then
     rm -rf -- "$profile"
     echo "removed $profile"

@@ -23,7 +23,12 @@ in {
     ".config/nvim".source = mkDotfileSymlink "external/nvim";
     # herdr
     ".config/herdr/config.toml".source = mkDotfileSymlink "external/herdr.toml";
+    # Shared agent instructions
+    ".claude/CLAUDE.md".source = mkDotfileSymlink "config/agent-rules.md";
+    ".codex/AGENTS.md".source = mkDotfileSymlink "config/agent-rules.md";
+    ".gemini/GEMINI.md".source = mkDotfileSymlink "config/agent-rules.md";
     # scripts
+    ".local/bin/fw".source = mkDotfileSymlink "bin/fw";
     "bin/common".source = mkDotfileSymlink "bin";
   };
 }

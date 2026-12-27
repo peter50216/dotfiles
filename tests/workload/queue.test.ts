@@ -27,6 +27,7 @@ test("parseCli normalizes all run forms and preserves command arguments", () => 
     expect(parseCli([...prefix, "--", ...args])).toEqual({
       kind: "run",
       tier: "auto",
+      memory: "6G",
       args,
     });
     expect(parseCli([...prefix, "--"])).toEqual({ kind: "usage" });

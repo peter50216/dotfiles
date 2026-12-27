@@ -4,12 +4,12 @@ stylua = "latest"
 "github:kamadorueda/alejandra" = { version = "latest", matching = "musl" }
 
 [tasks.check]
-description = "Nix syntax, nix/lua formatting, shellcheck, and workload tests"
+description = "Nix syntax, nix/lua formatting, shellcheck, and workload and fw tests"
 run = [
-  "bun test tests/workload",
+  "bun test tests/workload tests/fw",
   "nix-instantiate --parse default.nix > /dev/null",
   "alejandra --check . --exclude ./npins",
   "stylua --check external/nvim",
   # bin/rgr is vendored third-party code and stays out of shellcheck.
-  "shellcheck bin/unarchive bin/update-shell-completions setup/fetch.sh setup/install.sh config/chrome-reaper.sh",
+  "shellcheck bin/fw bin/workload bin/unarchive bin/update-shell-completions setup/fetch.sh setup/install.sh config/chrome-reaper.sh",
 ]

@@ -7,7 +7,7 @@
   cfg = config.dotfiles.chromeReaper;
   reaper = pkgs.writeShellApplication {
     name = "chrome-reaper";
-    runtimeInputs = with pkgs; [coreutils gawk gnugrep iproute2 procps];
+    runtimeInputs = with pkgs; [coreutils gawk gnugrep iproute2 procps systemd];
     text = builtins.readFile ./chrome-reaper.sh;
   };
 in {

@@ -210,18 +210,29 @@ export function parseCli(
   argv: string[],
 ):
   | { kind: "status" }
-  | { kind: "run"; tier: Tier; args: string[] }
+  | { kind: "run"; tier: Tier; memory: string | null; args: string[] }
   | { kind: "usage" } {
   const first = argv[0];
   if (first === "status" && argv.length === 1) {
     return { kind: "status" };
   }
-  const separator =
+  let separator =
     first === "run" || first === "heavy" || first === "medium" ? 1 : 0;
+  let memory: string | null = "6G";
+  if (argv[separator] === "--no-mem-limit") {
+    memory = null;
+    separator++;
+  } else if (argv[separator] === "--mem") {
+    const value = argv[separator + 1] ?? "";
+    if (value !== "none" && !/^[1-9][0-9]*[KMGT]?$/.test(value))
+      return { kind: "usage" };
+    memory = value === "none" ? null : value;
+    separator += 2;
+  }
   if (argv[separator] !== "--" || argv.length <= separator + 1) {
     return { kind: "usage" };
   }
-  return { kind: "run", tier: "auto", args: argv.slice(separator + 1) };
+  return { kind: "run", tier: "auto", memory, args: argv.slice(separator + 1) };
 }
 
 const SHELL_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "fish"]);
@@ -545,13 +556,29 @@ function normalizeSample(result: string | SampleResult): SampleResult {
   return typeof result === "string" ? { memory: result, cpu: "" } : result;
 }
 
+export function scopePrefix(unit: string, memory: string | null) {
+  return [
+    "systemd-run", "--user", "--scope", "--slice-inherit", "--quiet",
+    "--unit=" + unit,
+    ...(memory ? ["-p", "MemoryMax=" + memory] : []),
+    "--",
+  ];
+}
+
+export function userManagerAvailable() {
+  return !!Bun.which("systemd-run") && !!Bun.which("systemctl") &&
+    Bun.spawnSync(["systemctl", "--user", "show", "-p", "Version"], {
+      timeout: 2000,
+    }).success;
+}
+
 export async function main(
   root = "/tmp/workload-" + process.getuid!(),
   measure: () => string | SampleResult = sample,
 ) {
   const parsed = parseCli(process.argv.slice(2));
   if (parsed.kind === "usage") {
-    console.error("usage: workload status | workload [run] -- command [args...]");
+    console.error("usage: workload status | workload [run] [--mem SIZE|none | --no-mem-limit] -- command [args...]");
     return 2;
   }
   const maxConcurrent = parseEnvInt(
@@ -660,6 +687,16 @@ export async function main(
       : {}),
     queued: Date.now(),
   };
+  let unit: string | undefined;
+  function stopScope() {
+    if (!unit) return false;
+    const result = Bun.spawnSync(["systemctl", "--user", "stop", unit], {
+      env: { ...process.env, LC_ALL: "C" },
+    });
+    if (!result.success && !result.stderr.toString().includes("not loaded"))
+      console.error("workload: cannot stop", unit, result.stderr.toString().trim());
+    return result.success;
+  }
   let signal = 0;
   // Session owners such as full-run send cancellation to all groups in their session.
   const supervised = process.env.WORKLOAD_KEEP_SESSION === "1";
@@ -671,6 +708,7 @@ export async function main(
   ] as const) {
     process.on(name, () => {
       signal = num;
+      if (stopScope()) return;
       if (child)
         try {
           if (!supervised) process.kill(-child.pid, name);
@@ -728,6 +766,12 @@ export async function main(
       await Bun.sleep(pollMs);
     }
     if (signal) return 128 + signal;
+    if (userManagerAvailable()) {
+      unit = "workload-" + id + ".scope";
+      process.once("exit", stopScope);
+    } else {
+      console.error("workload: user manager unavailable, running without a scope or memory limit");
+    }
     const niceBin = Bun.which("nice");
     const startedAt = Date.now();
     // A supervisor keeps the lease if the CLI dies. Close it before a daemon can inherit it.
@@ -738,6 +782,7 @@ export async function main(
         "-c",
         'trap "exit 143" TERM; trap "exit 129" HUP; trap "exit 130" INT; "$@" 3>&-; exit $?',
         "workload",
+        ...(unit ? scopePrefix(unit, parsed.memory) : []),
         ...args,
       ],
       {
@@ -765,6 +810,8 @@ export async function main(
     }
     return signal ? 128 + signal : code;
   } finally {
+    process.off("exit", stopScope);
+    stopScope();
     closeSync(lease);
     update(() => {});
   }
